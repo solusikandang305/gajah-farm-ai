@@ -1,6 +1,31 @@
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+
+    if (!env.TELEGRAM_BOT_TOKEN) {
+      return new Response("Token belum dipasang", { status: 500 });
+    }
+
+    // Mengaktifkan webhook Telegram
+    if (request.method === "GET" && url.pathname === "/setup-webhook") {
+      const result = await fetch(
+        "https://api.telegram.org/bot" +
+          env.TELEGRAM_BOT_TOKEN +
+          "/setWebhook",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: "https://gajah-farm-ai.solusikandang.workers.dev/telegram"
+          })
+        }
+      );
+
+      return new Response(await result.text(), {
+        headers: { "Content-Type": "application/json" }
+      });
+    }
 
     if (request.method === "GET" && url.pathname === "/") {
       return new Response("GAJAH FARM AI AKTIF");
@@ -10,19 +35,10 @@ export default {
       return new Response("Not found", { status: 404 });
     }
 
-    if (!env.TELEGRAM_BOT_TOKEN) {
-      return new Response("Token belum dipasang", { status: 500 });
-    }
-
-    let update;
-    try {
-      update = await request.json();
-    } catch {
-      return new Response("JSON tidak valid", { status: 400 });
-    }
-
+    const update = await request.json();
     const msg = update.message || update.edited_message;
-    if (!msg || !msg.chat || !msg.text) {
+
+    if (!msg || !msg.text || (msg.from && msg.from.is_bot)) {
       return new Response("OK");
     }
 
@@ -37,7 +53,7 @@ export default {
         "Analisis AI belum diaktifkan.";
     }
 
-    const result = await fetch(
+    await fetch(
       "https://api.telegram.org/bot" +
         env.TELEGRAM_BOT_TOKEN +
         "/sendMessage",
@@ -50,12 +66,6 @@ export default {
         })
       }
     );
-
-    if (!result.ok) {
-      return new Response("Telegram gagal mengirim balasan", {
-        status: 502
-      });
-    }
 
     return new Response("OK");
   }
