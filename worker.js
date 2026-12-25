@@ -1,4 +1,6 @@
 
+const TELEGRAM_URL = "https://api.telegram.org";
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -7,27 +9,22 @@ export default {
       return new Response("GAJAH FARM AI AKTIF");
     }
 
+    if (!env.TELEGRAM_BOT_TOKEN || !env.OPENAI_API_KEY) {
+      return new Response("Secret belum lengkap", { status: 500 });
+    }
+
     if (request.method === "GET" && url.pathname === "/setup-webhook") {
-      const r = await fetch(
-        `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/setWebhook`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            url: "https://gajah-farm-ai.solusikandang.workers.dev/telegram"
-          })
-        }
-      );
-      return new Response(await r.text());
+      const result = await telegram(env, "setWebhook", {
+        url: "https://gajah-farm-ai.solusikandang.workers.dev/telegram"
+      });
+      return Response.json(result);
     }
 
     if (request.method !== "POST" || url.pathname !== "/telegram") {
       return new Response("Not found", { status: 404 });
     }
 
-    if (!env.TELEGRAM_BOT_TOKEN || !env.OPENAI_API_KEY) {
-      return new Response("Secret belum lengkap", { status: 500 });
-    }
+    let chatId = null;
 
     try {
       const update = await request.json();
@@ -37,63 +34,78 @@ export default {
         return new Response("OK");
       }
 
-      const chatId = msg.chat.id;
-      const text = msg.text || msg.caption || "Tolong analisis foto laporan kandang ini.";
+      chatId = msg.chat.id;
 
-      if (msg.text && msg.text.startsWith("/start")) {
-        await sendTelegram(chatId,
-          "GAJAH FARM AI siap menerima laporan teks dan foto kandang.",
-          env
+      const text = msg.text || msg.caption || "";
+
+      if (text.startsWith("/start")) {
+        await sendTelegram(
+          env,
+          chatId,
+          "GAJAH FARM AI siap menerima laporan teks dan foto kandang."
         );
         return new Response("OK");
       }
 
-      let content = [
-        {
-          type: "input_text",
-          text:
-            "Kamu adalah GAJAH FARM AI, asisten analisis peternakan ayam broiler. " +
-            "Analisis laporan berikut dengan teliti dalam bahasa Indonesia. " +
-            "Periksa umur ayam, populasi, kematian, konsumsi pakan, BW, FCR, " +
-            "dan kondisi kandang jika datanya tersedia. " +
-            "Jangan mengarang angka yang tidak terlihat atau tidak diberikan. " +
-            "Jika data kurang jelas, tanyakan. Bedakan fakta, dugaan, dan saran. " +
-            "Jangan menetapkan diagnosis penyakit hanya dari foto. " +
-            "Berikan ringkasan, temuan, dan tindakan yang disarankan.\n\n" +
-            "Pesan peternak: " + text
-        }
-      ];
+      if (!text && !msg.photo) {
+        return new Response("OK");
+      }
 
-      if (msg.photo && msg.photo.length) {
+      // Beri tanda bahwa laporan sedang diproses
+      await sendTelegram(env, chatId, "Laporan diterima. Sedang dianalisis...");
+
+      const content = [{
+        type: "input_text",
+        text:
+          "Kamu adalah GAJAH FARM AI, analis teknis peternakan ayam broiler. " +
+          "Gunakan bahasa Indonesia yang jelas dan praktis. " +
+          "Analisis umur ayam, populasi, kematian, pakan, BW, FCR, " +
+          "ventilasi dan kondisi kandang jika datanya tersedia. " +
+          "Hitung persentase kematian hanya jika populasi diketahui. " +
+          "Jangan mengarang angka. Bedakan fakta dan dugaan. " +
+          "Jika data kurang, tanyakan. Jangan memastikan diagnosis penyakit " +
+          "hanya dari foto. Berikan ringkasan, temuan dan tindakan yang disarankan.\n\n" +
+          "Laporan peternak: " + text
+      }];
+
+      // Jika pesan berisi foto, ambil foto dari Telegram
+      if (msg.photo && msg.photo.length > 0) {
         const photo = msg.photo[msg.photo.length - 1];
 
-        const fileResponse = await fetch(
-          `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getFile?file_id=${photo.file_id}`
-        );
-        const fileData = await fileResponse.json();
+        const fileData = await telegram(env, "getFile", {
+          file_id: photo.file_id
+        });
 
         if (!fileData.ok) {
-          throw new Error("Foto Telegram gagal diambil");
+          throw new Error("Telegram gagal mengambil foto");
         }
 
         const imageResponse = await fetch(
-          `https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${fileData.result.file_path}`
+          `${TELEGRAM_URL}/file/bot${env.TELEGRAM_BOT_TOKEN}/${fileData.result.file_path}`
         );
 
-        const imageBytes = new Uint8Array(await imageResponse.arrayBuffer());
+        if (!imageResponse.ok) {
+          throw new Error("Gagal mengunduh foto Telegram");
+        }
+
+        const imageBytes = new Uint8Array(
+          await imageResponse.arrayBuffer()
+        );
 
         if (imageBytes.length > 8 * 1024 * 1024) {
-          await sendTelegram(chatId, "Ukuran foto terlalu besar. Kirim foto lebih kecil.", env);
-          return new Response("OK");
+          throw new Error("Foto terlalu besar. Kirim foto lebih kecil.");
         }
 
         let binary = "";
         for (let i = 0; i < imageBytes.length; i += 8192) {
-          binary += String.fromCharCode(...imageBytes.subarray(i, i + 8192));
+          binary += String.fromCharCode(
+            ...imageBytes.subarray(i, i + 8192)
+          );
         }
 
         const base64 = btoa(binary);
-        const mime = fileData.result.file_path.endsWith(".png")
+        const path = fileData.result.file_path || "";
+        const mime = path.toLowerCase().endsWith(".png")
           ? "image/png"
           : "image/jpeg";
 
@@ -104,6 +116,7 @@ export default {
         });
       }
 
+      // Kirim laporan ke OpenAI
       const aiResponse = await fetch(
         "https://api.openai.com/v1/responses",
         {
@@ -115,9 +128,12 @@ export default {
           body: JSON.stringify({
             model: "gpt-6.3-astra",
             instructions:
-              "Anda adalah analis teknis peternakan broiler GAJAH FARM. " +
-              "Utamakan ketelitian angka dan keselamatan ternak.",
-            input: [{ role: "user", content }],
+              "Anda adalah analis peternakan broiler GAJAH FARM. " +
+              "Periksa angka dengan teliti dan jangan membuat data sendiri.",
+            input: [{
+              role: "user",
+              content: content
+            }],
             max_output_tokens: 900
           })
         }
@@ -127,44 +143,73 @@ export default {
 
       if (!aiResponse.ok) {
         throw new Error(
-          aiData.error?.message || "OpenAI gagal memproses laporan"
+          aiData.error?.message || `OpenAI error ${aiResponse.status}`
         );
       }
 
-      const answer = (aiData.output || [])
-        .filter(item => item.type === "message")
-        .flatMap(item => item.content || [])
-        .filter(item => item.type === "output_text")
-        .map(item => item.text)
-        .join("\n");
+      const answer =
+        aiData.output_text ||
+        (aiData.output || [])
+          .filter(item => item.type === "message")
+          .flatMap(item => item.content || [])
+          .filter(item => item.type === "output_text")
+          .map(item => item.text)
+          .join("\n");
 
       if (!answer) {
         throw new Error("AI tidak menghasilkan jawaban");
       }
 
-      await sendTelegram(chatId, answer, env);
+      await sendTelegram(env, chatId, answer);
       return new Response("OK");
 
     } catch (error) {
-      return new Response("Gagal: " + error.message, { status: 500 });
+      console.log("GAJAH FARM ERROR:", error.message);
+
+      if (chatId !== null) {
+        try {
+          await sendTelegram(
+            env,
+            chatId,
+            "GAGAL ANALISIS: " + error.message
+          );
+        } catch (telegramError) {
+          console.log("TELEGRAM ERROR:", telegramError.message);
+        }
+      }
+
+      return new Response("OK");
     }
   }
 };
 
-async function sendTelegram(chatId, text, env) {
+async function telegram(env, method, data) {
+  const response = await fetch(
+    `${TELEGRAM_URL}/bot${env.TELEGRAM_BOT_TOKEN}/${method}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data)
+    }
+  );
+
+  const result = await response.json();
+
+  if (!response.ok || !result.ok) {
+    throw new Error(result.description || "Telegram API gagal");
+  }
+
+  return result;
+}
+
+async function sendTelegram(env, chatId, text) {
   const chunks = text.match(/[\s\S]{1,3900}/g) || ["Tidak ada jawaban."];
 
   for (const chunk of chunks) {
-    await fetch(
-      `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: chunk
-        })
-      }
-    );
+    await telegram(env, "sendMessage", {
+      chat_id: chatId,
+      text: chunk
+    });
   }
 }
+
